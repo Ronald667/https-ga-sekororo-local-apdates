@@ -22,15 +22,126 @@ const angularApp = new AngularNodeAppEngine();
 
 app.use(express.json({ limit: '25mb' }));
 
-// Initialize Gemini API client
-const ai = new GoogleGenAI({
-  apiKey: process.env['GEMINI_API_KEY'] || '',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
+import { Response } from 'express';
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env['GEMINI_API_KEY']?.trim() || '';
+  if (!apiKey) {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function getErrorStatus(error: unknown): number | undefined {
+  if (typeof error === 'object' && error !== null && 'status' in error) {
+    const status = (error as { status?: unknown }).status;
+    if (typeof status === 'number') return status;
+  }
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) return 429;
+  if (msg.includes('403') || msg.includes('PERMISSION_DENIED')) return 403;
+  if (msg.includes('API_KEY_INVALID') || msg.includes('400')) return 400;
+  if (msg.includes('404') || msg.includes('NOT_FOUND')) return 404;
+  return undefined;
+}
+
+function isQuotaOrRateLimitError(error: unknown): boolean {
+  const status = getErrorStatus(error);
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return (
+    status === 429 ||
+    status === 503 ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.toLowerCase().includes('quota') ||
+    msg.toLowerCase().includes('rate limit')
+  );
+}
+
+async function runWithGeminiFallback<T>(
+  ai: GoogleGenAI,
+  task: (model: string) => Promise<T>
+): Promise<T> {
+  const models = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  let lastError: unknown;
+
+  for (const model of models) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await task(model);
+      } catch (error: unknown) {
+        lastError = error;
+        if (!isQuotaOrRateLimitError(error)) {
+          throw error;
+        }
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 900));
+        }
+      }
     }
   }
-});
+
+  throw lastError;
+}
+
+function parseGeminiJson(rawText: string | undefined): Record<string, unknown> {
+  if (!rawText) return {};
+  const cleaned = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned) as Record<string, unknown>;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+      } catch {
+        return {};
+      }
+    }
+    return {};
+  }
+}
+
+function handleGeminiError(res: Response, error: unknown, fallback: string): void {
+  const status = getErrorStatus(error);
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+
+  if (isQuotaOrRateLimitError(error)) {
+    console.warn(`Gemini API quota/rate limit reached: ${fallback}`);
+    res.status(429).json({
+      success: false,
+      error:
+        'Gemini API quota or rate limit exceeded. Please wait a moment and try again, or select a billing-enabled API key in Settings > Secrets.',
+    });
+    return;
+  }
+
+  if (status === 403 || status === 400 || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+    console.warn(`Gemini API key issue: ${fallback}`);
+    res.status(status === 403 ? 403 : 400).json({
+      success: false,
+      error:
+        'Your Gemini API key is invalid or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.',
+    });
+    return;
+  }
+
+  console.error(`${fallback}:`, error);
+  res.status(status && status >= 400 && status < 600 ? status : 500).json({
+    success: false,
+    error: getErrorMessage(error, fallback),
+  });
+}
 
 const ALLOWED_MEDIA_MIME_TYPES = new Set([
   'image/jpeg',
@@ -430,6 +541,7 @@ app.patch('/api/stories/:id', async (req, res) => {
     if (typeof body.imageUrl === 'string') updates['image_url'] = sanitizeUrl(body.imageUrl);
     if (typeof body.likes === 'number' && Number.isFinite(body.likes)) updates['likes'] = body.likes;
     if (typeof body.views === 'number' && Number.isFinite(body.views)) updates['views'] = body.views;
+    if (typeof body.isFeatured === 'boolean') updates['is_featured'] = body.isFeatured;
 
     if (typeof updates['title'] === 'string' && typeof updates['content'] === 'string') {
       const { error } = await supabase.from('stories').upsert({
@@ -515,6 +627,28 @@ app.post('/api/gallery', async (req, res) => {
     res.json({ success: true, persisted: true });
   } catch (error: unknown) {
     res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to save gallery item') });
+  }
+});
+
+// Delete a gallery item in Supabase
+app.delete('/api/gallery/:id', async (req, res) => {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ success: true, persisted: false });
+    return;
+  }
+
+  try {
+    const id = req.params['id'];
+    const { error } = await supabase.from('gallery_items').delete().eq('id', id);
+    if (error) {
+      res.status(500).json({ success: false, persisted: false, error: error.message });
+      return;
+    }
+
+    res.json({ success: true, persisted: true });
+  } catch (error: unknown) {
+    res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to delete gallery item') });
   }
 });
 
@@ -696,84 +830,118 @@ app.post('/api/newsletter/subscribe', async (req, res) => {
 
 // API endpoint to generate custom Ga-Sekororo local news story with AI
 app.post('/api/ai/generate-story', async (req, res) => {
-  try {
-    const { prompt, category } = req.body;
-    const systemPrompt = `You are a professional senior journalist and cultural editor for "Ga Sekororo Local Stories", a media outlet covering Ga-Sekororo in Limpopo, South Africa. Write a captivating, authentic news article, cultural feature, or entertainment piece based on the user's prompt and category (${category}). Include a compelling headline, author byline, read time, and well-structured markdown body with rich local context (mentioning local landmarks like Blyde River Canyon foothills, Drakensberg escarpment, local traditional leadership, community initiatives, or vibrant culture). Return a JSON object with keys: title, excerpt, content, author, readTime, category.`;
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt || 'Write a report on recent community developments in Ga-Sekororo',
-      config: {
-        systemInstruction: systemPrompt,
-        responseMimeType: 'application/json',
-      }
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      success: false,
+      error: 'Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.',
     });
+    return;
+  }
 
-    const text = response.text || '{}';
-    const storyData = JSON.parse(text);
+  try {
+    const { prompt, category } = req.body ?? {};
+    const safeCategory = typeof category === 'string' && category.trim() ? category.trim() : 'Local News';
+    const safePrompt =
+      typeof prompt === 'string' && prompt.trim()
+        ? prompt.trim()
+        : 'Write a report on recent community developments in Ga-Sekororo';
+    const systemPrompt = `You are a professional senior journalist and cultural editor for "Ga Sekororo Local Stories", a media outlet covering Ga-Sekororo in Limpopo, South Africa. Write a captivating, authentic news article, cultural feature, or entertainment piece based on the user's prompt and category (${safeCategory}). Include a compelling headline, author byline, read time, and well-structured markdown body with rich local context (mentioning local landmarks like Blyde River Canyon foothills, Drakensberg escarpment, local traditional leadership, community initiatives, or vibrant culture). Return ONLY a valid JSON object with keys: title, excerpt, content, author, readTime, category.`;
+
+    const response = await runWithGeminiFallback(ai, (model) =>
+      ai.models.generateContent({
+        model,
+        contents: safePrompt,
+        config: {
+          systemInstruction: systemPrompt,
+          responseMimeType: 'application/json',
+        },
+      })
+    );
+
+    const storyData = parseGeminiJson(response.text);
     res.json({ success: true, story: storyData });
   } catch (error: unknown) {
-    console.error('Error generating story with Gemini:', error);
-    res.status(500).json({
-      success: false,
-      error: getErrorMessage(error, 'Failed to generate story'),
-    });
+    handleGeminiError(res, error, 'Failed to generate story');
   }
 });
 
 // API endpoint to fetch latest news using Google Search grounding
 app.post('/api/ai/fetch-google-news', async (_req, res) => {
-  try {
-    const systemPrompt = `You are the automated Google News Intelligence gathering agent for "Ga Sekororo Local Stories". Search Google for recent news, agricultural updates, traditional council announcements, or regional developments in Ga-Sekororo, Tzaneen, and Limpopo Province. Synthesize the findings into a fresh, compelling news article. Return a JSON object with keys: title, excerpt, content, author, readTime, category.`;
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: 'Search Google for the latest news, events, farming updates, or community developments in Ga-Sekororo and Limpopo Province.',
-      config: {
-        tools: [{ googleSearch: {} }],
-        systemInstruction: systemPrompt,
-        responseMimeType: 'application/json',
-      }
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      success: false,
+      error: 'Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.',
     });
+    return;
+  }
 
-    const text = response.text || '{}';
-    const storyData = JSON.parse(text);
-    
+  try {
+    const systemPrompt = `You are the automated Google News Intelligence gathering agent for "Ga Sekororo Local Stories". Search Google for recent news, agricultural updates, traditional council announcements, or regional developments in Ga-Sekororo, Tzaneen, and Limpopo Province. Synthesize the findings into a fresh, compelling news article. Return ONLY a raw JSON object (no markdown fences) with keys: title, excerpt, content, author, readTime, category.`;
+
+    const response = await runWithGeminiFallback(ai, (model) =>
+      ai.models.generateContent({
+        model,
+        contents:
+          'Search Google for the latest news, events, farming updates, or community developments in Ga-Sekororo and Limpopo Province.',
+        config: {
+          tools: [{ googleSearch: {} }],
+          systemInstruction: systemPrompt,
+        },
+      })
+    );
+
+    const storyData = parseGeminiJson(response.text);
+    if (!storyData['title'] && response.text) {
+      storyData['title'] = 'Latest Limpopo & Ga-Sekororo News Dispatch';
+      storyData['content'] = response.text;
+      storyData['excerpt'] = response.text.slice(0, 160);
+    }
+
     const candidate = response.candidates?.[0];
     const groundingMetadata = candidate?.groundingMetadata;
     const searchChunks = groundingMetadata?.groundingChunks || [];
 
     res.json({ success: true, story: storyData, sources: searchChunks });
   } catch (error: unknown) {
-    console.error('Error fetching Google news with grounding:', error);
-    res.status(500).json({
-      success: false,
-      error: getErrorMessage(error, 'Failed to fetch Google news'),
-    });
+    handleGeminiError(res, error, 'Failed to fetch Google news');
   }
 });
 
 // API endpoint for Sekororo AI Reporter / Cultural Guide Q&A
 app.post('/api/ai/ask-reporter', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      success: false,
+      error: 'Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.',
+    });
+    return;
+  }
+
   try {
-    const { question } = req.body;
+    const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+    if (!question) {
+      res.status(400).json({ success: false, error: 'Please enter a question for Mmanapo.' });
+      return;
+    }
+
     const systemPrompt = `You are "Mmanapo", the Sekororo AI Reporter and Cultural Guide. You have deep knowledge of Ga-Sekororo history, traditional customs of the Lobedu and Northern Sotho communities, local leadership under the Sekororo Traditional Council, tourism attractions around the Blyde River Canyon, local farming (avocado, mango, citrus), and community news. Answer questions politely, warmly, and knowledgeably with a local touch.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: question,
-      config: {
-        systemInstruction: systemPrompt,
-      }
-    });
+    const response = await runWithGeminiFallback(ai, (model) =>
+      ai.models.generateContent({
+        model,
+        contents: question,
+        config: {
+          systemInstruction: systemPrompt,
+        },
+      })
+    );
 
     res.json({ success: true, answer: response.text || 'No response generated.' });
   } catch (error: unknown) {
-    console.error('Error in AI reporter:', error);
-    res.status(500).json({
-      success: false,
-      error: getErrorMessage(error, 'Failed to get answer'),
-    });
+    handleGeminiError(res, error, 'Failed to get answer');
   }
 });
 

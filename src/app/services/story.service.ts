@@ -446,6 +446,112 @@ export class StoryService {
     }).catch(() => undefined);
   }
 
+  private async postJsonAwait(
+    url: string,
+    method: 'POST' | 'PATCH' | 'DELETE',
+    payload?: unknown
+  ): Promise<{ success: boolean; persisted?: boolean; error?: string }> {
+    if (!isPlatformBrowser(this.platformId)) {
+      return { success: true, persisted: false };
+    }
+    try {
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: payload !== undefined ? JSON.stringify(payload) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.success === false) {
+        return {
+          success: false,
+          persisted: false,
+          error: data.error || `Request failed (${res.status})`,
+        };
+      }
+      return { success: true, persisted: Boolean(data.persisted) };
+    } catch {
+      return {
+        success: false,
+        persisted: false,
+        error: 'Network error while saving to server.',
+      };
+    }
+  }
+
+  private async prepareUploadPayload(
+    file: File
+  ): Promise<{ dataBase64: string; contentType: string; fileName: string }> {
+    const type = file.type || 'application/octet-stream';
+    const isCompressibleImage =
+      isPlatformBrowser(this.platformId) &&
+      (type === 'image/jpeg' || type === 'image/png' || type === 'image/webp') &&
+      file.size > 2.2 * 1024 * 1024;
+
+    if (isCompressibleImage) {
+      try {
+        const compressed = await this.compressImageFile(file);
+        if (compressed) {
+          return compressed;
+        }
+      } catch {
+        // Fallback to raw file if canvas compression is unavailable
+      }
+    }
+
+    const dataBase64 = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ''));
+      reader.onerror = () => reject(new Error('Failed to read selected file'));
+      reader.readAsDataURL(file);
+    });
+
+    return { dataBase64, contentType: type, fileName: file.name };
+  }
+
+  private async compressImageFile(
+    file: File
+  ): Promise<{ dataBase64: string; contentType: string; fileName: string } | null> {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image decode failed'));
+        el.src = objectUrl;
+      });
+
+      const maxDim = 1600;
+      let width = img.naturalWidth || img.width;
+      let height = img.naturalHeight || img.height;
+      if (width > maxDim || height > maxDim) {
+        if (width >= height) {
+          height = Math.round((height * maxDim) / width);
+          width = maxDim;
+        } else {
+          width = Math.round((width * maxDim) / height);
+          height = maxDim;
+        }
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0, width, height);
+
+      const dataBase64 = canvas.toDataURL('image/jpeg', 0.82);
+      const baseName = file.name.replace(/\.[^.]+$/, '') || 'photo';
+      return {
+        dataBase64,
+        contentType: 'image/jpeg',
+        fileName: `${baseName}.jpg`,
+      };
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
   saveToStorage() {
     if (!isPlatformBrowser(this.platformId)) return;
     try {
@@ -462,20 +568,15 @@ export class StoryService {
     folder: 'stories' | 'gallery' | 'podcasts' | 'submissions' | 'uploads' = 'stories'
   ): Promise<{ url?: string; error?: string }> {
     try {
-      const dataBase64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? ''));
-        reader.onerror = () => reject(new Error('Failed to read selected file'));
-        reader.readAsDataURL(file);
-      });
+      const prepared = await this.prepareUploadPayload(file);
 
       const res = await fetch('/api/storage/upload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          fileName: file.name,
-          contentType: file.type || 'image/jpeg',
-          dataBase64,
+          fileName: prepared.fileName,
+          contentType: prepared.contentType,
+          dataBase64: prepared.dataBase64,
           folder,
         }),
       });
@@ -529,6 +630,12 @@ export class StoryService {
     this.stories.update(list => [newStory, ...list]);
     this.saveToStorage();
     this.postJson('/api/stories', 'POST', newStory);
+  }
+
+  async publishStoryAsync(newStory: Story): Promise<{ success: boolean; persisted?: boolean; error?: string }> {
+    this.stories.update(list => [newStory, ...list]);
+    this.saveToStorage();
+    return this.postJsonAwait('/api/stories', 'POST', newStory);
   }
 
   addComment(storyId: string, author: string, text: string) {
@@ -673,13 +780,36 @@ export class StoryService {
     this.postJson(`/api/stories/${encodeURIComponent(updatedStory.id)}`, 'PATCH', updatedStory);
   }
 
+  async updateStoryAsync(updatedStory: Story): Promise<{ success: boolean; persisted?: boolean; error?: string }> {
+    this.stories.update(list => list.map(s => s.id === updatedStory.id ? updatedStory : s));
+    this.saveToStorage();
+    return this.postJsonAwait(`/api/stories/${encodeURIComponent(updatedStory.id)}`, 'PATCH', updatedStory);
+  }
+
   deleteStory(id: string) {
     this.stories.update(list => list.filter(s => s.id !== id));
     this.saveToStorage();
     this.postJson(`/api/stories/${encodeURIComponent(id)}`, 'DELETE');
   }
 
-  async generateAiStory(prompt: string, category: string): Promise<Story | null> {
+  async addGalleryItemAsync(
+    item: Omit<GalleryItem, 'id'>
+  ): Promise<{ item: GalleryItem; success: boolean; persisted?: boolean; error?: string }> {
+    const newItem: GalleryItem = {
+      id: 'gal_' + Date.now(),
+      ...item,
+    };
+    this.gallery.update(list => [newItem, ...list]);
+    const res = await this.postJsonAwait('/api/gallery', 'POST', newItem);
+    return { item: newItem, ...res };
+  }
+
+  deleteGalleryItem(id: string) {
+    this.gallery.update(list => list.filter(g => g.id !== id));
+    this.postJson(`/api/gallery/${encodeURIComponent(id)}`, 'DELETE');
+  }
+
+  async generateAiStory(prompt: string, category: string): Promise<{ story?: Story; error?: string }> {
     try {
       const res = await fetch('/api/ai/generate-story', {
         method: 'POST',
@@ -687,7 +817,7 @@ export class StoryService {
         body: JSON.stringify({ prompt, category })
       });
       const data = await res.json();
-      if (data.success && data.story) {
+      if (res.ok && data.success && data.story) {
         const cat = category || 'News';
         const newStory: Story = {
           id: 'ai_' + Date.now(),
@@ -707,22 +837,22 @@ export class StoryService {
         this.stories.update(list => [newStory, ...list]);
         this.saveToStorage();
         this.postJson('/api/stories', 'POST', newStory);
-        return newStory;
+        return { story: newStory };
       }
-    } catch (e) {
-      console.error('Failed to generate AI story', e);
+      return { error: data.error || 'Failed to generate story. Please try again.' };
+    } catch {
+      return { error: 'Network error while generating story. Please try again.' };
     }
-    return null;
   }
 
-  async fetchGoogleNews(): Promise<Story | null> {
+  async fetchGoogleNews(): Promise<{ story?: Story; error?: string }> {
     try {
       const res = await fetch('/api/ai/fetch-google-news', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       });
       const data = await res.json();
-      if (data.success && data.story) {
+      if (res.ok && data.success && data.story) {
         const cat = data.story.category || 'News';
         const newStory: Story = {
           id: 'google_news_' + Date.now(),
@@ -742,12 +872,12 @@ export class StoryService {
         this.stories.update(list => [newStory, ...list]);
         this.saveToStorage();
         this.postJson('/api/stories', 'POST', newStory);
-        return newStory;
+        return { story: newStory };
       }
-    } catch (e) {
-      console.error('Failed to fetch Google news', e);
+      return { error: data.error || 'Failed to fetch Google news update. Please try again.' };
+    } catch {
+      return { error: 'Network error while fetching live news. Please try again.' };
     }
-    return null;
   }
 
   async askAiReporter(question: string): Promise<string> {
@@ -758,11 +888,14 @@ export class StoryService {
         body: JSON.stringify({ question })
       });
       const data = await res.json();
-      if (data.success && data.answer) {
+      if (res.ok && data.success && data.answer) {
         return data.answer;
       }
-    } catch (e) {
-      console.error('Failed to ask AI reporter', e);
+      if (data.error) {
+        return data.error;
+      }
+    } catch {
+      // Network fallback handled below
     }
     return 'Greetings! I am Mmanapo, your Sekororo Cultural Guide. I am currently having trouble connecting to the network. Please try again shortly!';
   }

@@ -34,8 +34,9 @@ import { FormsModule } from '@angular/forms';
             </p>
 
             <div class="space-y-1.5">
-              <label class="text-xs font-semibold uppercase tracking-wider text-stone-700 font-sans">Category</label>
+              <label for="ai-story-category" class="text-xs font-semibold uppercase tracking-wider text-stone-700 font-sans">Category</label>
               <select 
+                id="ai-story-category"
                 [(ngModel)]="selectedCategory"
                 class="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-stone-900 bg-white"
               >
@@ -48,8 +49,9 @@ import { FormsModule } from '@angular/forms';
             </div>
 
             <div class="space-y-1.5">
-              <label class="text-xs font-semibold uppercase tracking-wider text-stone-700 font-sans">Story Prompt / Idea</label>
+              <label for="ai-story-prompt" class="text-xs font-semibold uppercase tracking-wider text-stone-700 font-sans">Story Prompt / Idea</label>
               <textarea 
+                id="ai-story-prompt"
                 [(ngModel)]="promptText"
                 rows="4"
                 placeholder="E.g., Local primary school in Ga-Sekororo wins provincial science expo with solar-powered water pump..."
@@ -104,15 +106,15 @@ export class AiStoryGeneratorModal {
     this.isGenerating.set(true);
     this.errorMessage = '';
 
-    const newStory = await this.storyService.generateAiStory(this.promptText, this.selectedCategory);
+    const result = await this.storyService.generateAiStory(this.promptText, this.selectedCategory);
     this.isGenerating.set(false);
 
-    if (newStory) {
+    if (result.story) {
       this.storyService.isAiStoryModalOpen.set(false);
       this.promptText = '';
-      this.storyService.activeStoryModal.set(newStory);
+      this.storyService.activeStoryModal.set(result.story);
     } else {
-      this.errorMessage = 'Failed to generate story. Please try again.';
+      this.errorMessage = result.error || 'Failed to generate story. Please try again.';
     }
   }
 }

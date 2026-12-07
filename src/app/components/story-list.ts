@@ -1,5 +1,5 @@
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
-import { StoryService, Story } from '../services/story.service';
+import { StoryService } from '../services/story.service';
 import { FormsModule } from '@angular/forms';
 
 @Component({
@@ -49,7 +49,7 @@ import { FormsModule } from '@angular/forms';
       </div>
 
       <!-- Categories Filter Tabs (Functional buttons with clean segmented style) -->
-      <div class="flex items-center gap-1.5 overflow-x-auto pb-4 mb-8 scrollbar-none">
+      <div class="flex items-center gap-1.5 overflow-x-auto pb-4 mb-6 scrollbar-none">
         @for (cat of categories; track cat) {
           <button 
             type="button"
@@ -63,12 +63,32 @@ import { FormsModule } from '@angular/forms';
         }
       </div>
 
+      @if (newsNotice(); as notice) {
+        <div
+          [class]="notice.type === 'success'
+            ? 'mb-6 flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900'
+            : 'mb-6 flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900'"
+        >
+          <span>{{ notice.text }}</span>
+          <button
+            type="button"
+            (click)="newsNotice.set(null)"
+            class="text-stone-500 hover:text-stone-900 shrink-0"
+            aria-label="Dismiss notification"
+          >
+            <span class="material-icons text-base">close</span>
+          </button>
+        </div>
+      }
+
       <!-- Stories Grid -->
       @if (filteredStories().length > 0) {
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
           @for (story of filteredStories(); track story.id) {
             <article 
+              tabindex="0"
               (click)="storyService.activeStoryModal.set(story)"
+              (keydown.enter)="storyService.activeStoryModal.set(story)"
               class="bg-white border border-stone-200 rounded-xl overflow-hidden hover:border-stone-400 transition-all cursor-pointer flex flex-col group shadow-sm"
             >
               <div class="h-48 relative overflow-hidden bg-stone-100">
@@ -140,6 +160,7 @@ import { FormsModule } from '@angular/forms';
 export class StoryList {
   storyService = inject(StoryService);
   isFetching = signal(false);
+  newsNotice = signal<{ type: 'success' | 'error'; text: string } | null>(null);
 
   categories = ['All', 'News', 'Entertainment', 'Community', 'Culture', 'Business', 'Sports'];
 
@@ -166,12 +187,19 @@ export class StoryList {
   async fetchGoogleNews() {
     if (this.isFetching()) return;
     this.isFetching.set(true);
-    const story = await this.storyService.fetchGoogleNews();
+    this.newsNotice.set(null);
+    const result = await this.storyService.fetchGoogleNews();
     this.isFetching.set(false);
-    if (story) {
-      alert(`Successfully fetched and published latest Google news update: "${story.title}"`);
+    if (result.story) {
+      this.newsNotice.set({
+        type: 'success',
+        text: `Published live Google News dispatch: "${result.story.title}"`,
+      });
     } else {
-      alert('Failed to fetch Google news update. Please try again.');
+      this.newsNotice.set({
+        type: 'error',
+        text: result.error || 'Failed to fetch Google news update. Please try again.',
+      });
     }
   }
 }
