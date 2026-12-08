@@ -25,7 +25,11 @@ app.use(express.json({ limit: '25mb' }));
 import { Response } from 'express';
 
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env['GEMINI_API_KEY']?.trim() || '';
+  const apiKey =
+    process.env['GEMINI_API_KEY']?.trim() ||
+    process.env['GOOGLE_GEMINI_API_KEY']?.trim() ||
+    process.env['GOOGLE_API_KEY']?.trim() ||
+    '';
   if (!apiKey) {
     return null;
   }
@@ -834,7 +838,8 @@ app.post('/api/ai/generate-story', async (req, res) => {
   if (!ai) {
     res.status(503).json({
       success: false,
-      error: 'Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.',
+      error:
+        'Gemini API key is not configured on this server. Add GEMINI_API_KEY in Vercel Environment Variables (then redeploy) or in AI Studio Settings > Secrets.',
     });
     return;
   }
@@ -872,7 +877,8 @@ app.post('/api/ai/fetch-google-news', async (_req, res) => {
   if (!ai) {
     res.status(503).json({
       success: false,
-      error: 'Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.',
+      error:
+        'Gemini API key is not configured on this server. Add GEMINI_API_KEY in Vercel Environment Variables (then redeploy) or in AI Studio Settings > Secrets.',
     });
     return;
   }
@@ -915,7 +921,8 @@ app.post('/api/ai/ask-reporter', async (req, res) => {
   if (!ai) {
     res.status(503).json({
       success: false,
-      error: 'Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.',
+      error:
+        'Gemini API key is not configured on this server. Add GEMINI_API_KEY in Vercel Environment Variables (then redeploy) or in AI Studio Settings > Secrets.',
     });
     return;
   }

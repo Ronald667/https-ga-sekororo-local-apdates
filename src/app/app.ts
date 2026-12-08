@@ -11,6 +11,7 @@ import { AiStoryGeneratorModal } from './components/ai-story-generator-modal';
 import { SubmitStory } from './components/submit-story';
 import { AdminDashboard } from './components/admin-dashboard';
 import { Footer } from './components/footer';
+import { OfflineIndicator } from './components/offline-indicator';
 
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -27,7 +28,8 @@ import { Footer } from './components/footer';
     AiStoryGeneratorModal,
     SubmitStory,
     AdminDashboard,
-    Footer
+    Footer,
+    OfflineIndicator
   ],
   templateUrl: './app.html',
   styleUrl: './app.css',

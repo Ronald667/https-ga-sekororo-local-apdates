@@ -1,11 +1,12 @@
 import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
 import { StoryService } from '../services/story.service';
 import { WeatherWidget } from './weather-widget';
+import { PwaInstallButton } from './pwa-install-button';
 
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-header',
-  imports: [WeatherWidget],
+  imports: [WeatherWidget, PwaInstallButton],
   template: `
     <header class="sticky top-0 z-40 bg-[#FBF9F5]/95 backdrop-blur-md border-b border-stone-200 px-6 py-4">
       <div class="max-w-7xl mx-auto flex items-center justify-between gap-4">
@@ -42,6 +43,8 @@ import { WeatherWidget } from './weather-widget';
         <!-- Zone 3: Live Weather & Actions -->
         <div class="flex items-center gap-2 sm:gap-2.5 shrink-0">
           <app-weather-widget />
+
+          <app-pwa-install-button />
 
           <span class="hidden md:block h-5 w-px bg-stone-200 mx-0.5" aria-hidden="true"></span>
 
